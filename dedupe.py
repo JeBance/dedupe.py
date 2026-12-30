@@ -2,7 +2,8 @@
 """
 dedupe.py — поиск дубликатов файлов по содержимому (SHA-256)
 с интерактивным ПЕРЕМЕЩЕНИЕМ дубликатов в папку _duplicates,
-восстановлением из карантина и логированием.
+автоматическим режимом --auto-from, восстановлением из карантина
+и логированием.
 
 Использование:
     python dedupe.py /path/to/folder
@@ -12,6 +13,8 @@ dedupe.py — поиск дубликатов файлов по содержим
     python dedupe.py /path/to/folder --exclude Android/data,.thumbnails
     python dedupe.py /path/to/folder --restore
     python dedupe.py /path/to/folder --restore --dry-run
+    python dedupe.py /path/to/Music --auto-from /path/to/Music/Macbook
+    python dedupe.py /path/to/Music --auto-from /path/to/Music/Macbook --dry-run
 """
 
 import argparse
@@ -44,7 +47,6 @@ def file_hash(path: str) -> str:
 
 
 def is_excluded(path: str, root: str, excludes: list) -> bool:
-    """Проверяет, попадает ли path под один из шаблонов exclude."""
     if not excludes:
         return False
     rel = os.path.relpath(path, root).replace(os.sep, "/")
@@ -62,7 +64,6 @@ def find_duplicates(root: str, min_size: int = 1, excludes=None):
     excludes = excludes or []
     by_size = defaultdict(list)
     for dirpath, dirnames, filenames in os.walk(root):
-        # Пропускаем _duplicates и исключённые папки (и не заходим внутрь)
         dirnames[:] = [
             d for d in dirnames
             if d != "_duplicates"
@@ -93,6 +94,82 @@ def find_duplicates(root: str, min_size: int = 1, excludes=None):
                 continue
 
     return {h: p for h, p in by_hash.items() if len(p) > 1}
+
+
+def find_duplicates_against(root: str, source_dir: str,
+                            min_size: int = 1, excludes=None):
+    """
+    Эталон — файлы ВНЕ source_dir (в пределах root).
+    Кандидаты — файлы ВНУТРИ source_dir.
+    Возвращает dict: hash -> [пути-кандидаты] для тех хешей,
+    что встречаются и в эталоне, и в source_dir.
+    """
+    excludes = excludes or []
+    source_dir = os.path.abspath(source_dir)
+
+    # 1. Эталон (вне source_dir)
+    ref_by_size = defaultdict(list)
+    for dirpath, dirnames, filenames in os.walk(root):
+        abs_dir = os.path.abspath(dirpath)
+        if os.path.basename(dirpath) == "_duplicates":
+            continue
+        dirnames[:] = [
+            d for d in dirnames
+            if not is_excluded(os.path.join(dirpath, d), root, excludes)
+        ]
+        if abs_dir == source_dir or abs_dir.startswith(source_dir + os.sep):
+            continue
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if is_excluded(path, root, excludes):
+                continue
+            try:
+                if os.path.islink(path):
+                    continue
+                size = os.path.getsize(path)
+                if size < min_size:
+                    continue
+                ref_by_size[size].append(path)
+            except OSError:
+                continue
+
+    # 2. Хеши эталона
+    ref_hashes = {}
+    for size, paths in ref_by_size.items():
+        for p in paths:
+            try:
+                ref_hashes[file_hash(p)] = size
+            except OSError:
+                continue
+
+    # 3. Кандидаты внутри source_dir
+    candidates = defaultdict(list)
+    for dirpath, dirnames, filenames in os.walk(source_dir):
+        if os.path.basename(dirpath) == "_duplicates":
+            continue
+        dirnames[:] = [
+            d for d in dirnames
+            if not is_excluded(os.path.join(dirpath, d), root, excludes)
+        ]
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if is_excluded(path, root, excludes):
+                continue
+            try:
+                if os.path.islink(path):
+                    continue
+                size = os.path.getsize(path)
+                if size < min_size:
+                    continue
+                if size not in ref_by_size:
+                    continue
+                h = file_hash(path)
+                if h in ref_hashes:
+                    candidates[h].append(path)
+            except OSError:
+                continue
+
+    return dict(candidates)
 
 
 def human_size(n: int) -> str:
@@ -132,7 +209,6 @@ MOVED_RE = re.compile(r"MOVED \| \[\d+\] (.+?) -> (.+)$")
 
 
 def parse_moved_log(log_path: str):
-    """Возвращает список (src, dst) из строк MOVED в логе."""
     entries = []
     if not os.path.exists(log_path):
         return entries
@@ -144,14 +220,12 @@ def parse_moved_log(log_path: str):
     return entries
 
 
-def restore(dups_root_dest: str, root: str, log_path: str, dry_run: bool = False):
-    """Возвращает файлы из карантина по записям MOVED из лога."""
+def restore(dest_dir: str, root: str, log_path: str, dry_run: bool = False):
     entries = parse_moved_log(log_path)
     if not entries:
         print(f"В логе {log_path} не найдено записей MOVED — восстанавливать нечего.")
         return
 
-    # Оставляем только те, что ещё лежат в карантине
     pending = [(s, d) for s, d in entries if os.path.exists(d)]
     already = len(entries) - len(pending)
 
@@ -167,9 +241,6 @@ def restore(dups_root_dest: str, root: str, log_path: str, dry_run: bool = False
     restored = 0
     for src, dst in pending:
         if os.path.exists(src):
-            target = unique_dest_path(os.path.dirname(src), os.path.basename(src),
-                                      suffix="_restored")
-            # unique_dest_path ожидает rel_path; подставим имя
             target = unique_dest_path(os.path.dirname(src), os.path.basename(src),
                                       suffix="_restored")
         else:
@@ -311,6 +382,44 @@ def dry_run_report(dups, root: str, dest_dir: str, log_path: str):
             log(f"DRY-RUN ERROR | [{n}] {p}: {e}", log_path)
 
 
+def auto_move(dups, root: str, dest_dir: str, log_path: str, dry_run: bool):
+    """Автоматическое перемещение кандидатов из --auto-from."""
+    total = sum(len(p) for p in dups.values())
+    total_wasted = 0
+    for h, paths in dups.items():
+        total_wasted += os.path.getsize(paths[0]) * len(paths)
+
+    print(f"Найдено файлов из источника, дублирующих эталон: {total}, "
+          f"освободится {human_size(total_wasted)}")
+
+    if dry_run:
+        print("\n[DRY-RUN] Будут перемещены:")
+        for h, paths in dups.items():
+            for p in paths:
+                rel = os.path.relpath(p, root)
+                target = os.path.join(dest_dir, rel)
+                print(f"  {p}  ->  {target}")
+                log(f"DRY-RUN | {p} -> {target}", log_path)
+        return
+
+    moved = 0
+    freed = 0
+    for h, paths in dups.items():
+        for p in paths:
+            try:
+                size = os.path.getsize(p)
+                new_path = move_file(p, root, dest_dir)
+                moved += 1
+                freed += size
+                print(f"  Перемещён: {p} -> {new_path}")
+                log(f"MOVED | {p} -> {new_path}", log_path)
+            except OSError as e:
+                print(f"  Не удалось переместить {p}: {e}", file=sys.stderr)
+                log(f"ERROR | {p}: {e}", log_path)
+
+    print(f"\nПеремещено: {moved}, освобождено {human_size(freed)}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Поиск дубликатов файлов по содержимому")
     parser.add_argument("root", help="Папка для сканирования")
@@ -327,6 +436,9 @@ def main():
                              "(например: Android/data,.thumbnails,node_modules)")
     parser.add_argument("--restore", action="store_true",
                         help="Вернуть файлы из _duplicates обратно по записям MOVED из лога")
+    parser.add_argument("--auto-from", default=None,
+                        help="Папка-источник внутри root: автоматически переместить "
+                             "все файлы из неё, дублирующие файлы вне неё")
     args = parser.parse_args()
 
     if not os.path.isdir(args.root):
@@ -345,6 +457,32 @@ def main():
         log(f"RESTORE START | dest={dest_dir} | dry_run={args.dry_run}", log_path)
         restore(dest_dir, root, log_path, dry_run=args.dry_run)
         log("RESTORE END", log_path)
+        return
+
+    if args.auto_from:
+        source_dir = os.path.abspath(args.auto_from)
+        if not os.path.isdir(source_dir):
+            print(f"Ошибка: --auto-from '{source_dir}' не папка", file=sys.stderr)
+            sys.exit(1)
+        if not (source_dir == root or source_dir.startswith(root + os.sep)):
+            print("Ошибка: --auto-from должна быть внутри root", file=sys.stderr)
+            sys.exit(1)
+
+        print(f"Сканирую: {root}")
+        print(f"Источник (убираем дубли): {source_dir}")
+        log(f"SCAN START | root={root} | auto_from={source_dir} | "
+            f"dry_run={args.dry_run} | min_size={args.min_size} | excludes={excludes}",
+            log_path)
+
+        dups = find_duplicates_against(root, source_dir, args.min_size, excludes)
+
+        if not dups:
+            print("Дубликатов из источника в эталоне не найдено.")
+            log("SCAN END | no duplicates", log_path)
+            return
+
+        auto_move(dups, root, dest_dir, log_path, args.dry_run)
+        log("SCAN END | auto move done", log_path)
         return
 
     print(f"Сканирую: {root} ...")
